@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="ms">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>KL Lepak: Bandaraya 3D (OSM Edition)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #0c1220; font-family: system-ui, -apple-system, sans-serif; color: #f8fafc; }
+    canvas { display: block; touch-action: none; }
+
+    #hud {
+      position: fixed; top: 12px; left: 12px; z-index: 10;
+      display: flex; flex-direction: column; gap: 8px; max-width: 340px;
+      pointer-events: none;
+    }
+    .panel {
+      background: rgba(15, 23, 42, 0.78); backdrop-filter: blur(8px);
+      border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 12px;
+      padding: 10px 12px; font-size: 13px; line-height: 1.4;
+      pointer-events: auto;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    button, label.btn {
+      background: #2563eb; color: #fff; border: none; border-radius: 8px;
+      padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    button.secondary, label.btn.secondary { background: #334155; }
+    button:hover, label.btn:hover { filter: brightness(1.1); }
+    input[type="file"] { display: none; }
+
+    #status { font-size: 12px; color: #cbd5e1; margin-top: 6px; }
+    #controls-hint {
+      position: fixed; bottom: 12px; left: 12px; z-index: 10;
+      background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 10px; padding: 8px 12px; font-size: 12px; color: #e2e8f0;
+    }
+    #minimap {
+      position: fixed; top: 12px; right: 12px; z-index: 10;
+      width: 156px; height: 156px; border-radius: 12px;
+      background: rgba(15, 23, 42, 0.82); border: 1px solid rgba(148, 163, 184, 0.3);
+    }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div class="panel">
+      <strong>KL Lepak: Bandaraya 3D</strong>
+      <div class="row">
+        <label class="btn" for="osmInput">Muat .OSM</label>
+        <input id="osmInput" type="file" accept=".osm,.xml" />
+        <button id="btnTime" class="secondary" type="button">Masa: Senja</button>
+        <button id="btnReset" class="secondary" type="button">Reset</button>
+      </div>
+      <div id="status">Mod: Jalan raya lalai (klik "Muat .OSM" untuk peta anda).</div>
+    </div>
+  </div>
+
+  <canvas id="minimap" width="156" height="156"></canvas>
+  <div id="controls-hint">
+    <b>WASD/Panah</b>: Gerak &nbsp;|&nbsp; <b>F</b>: Naik/Turun Motor &nbsp;|&nbsp; <b>Shift</b>: Lari/Boost &nbsp;|&nbsp; <b>T</b>: Masa &nbsp;|&nbsp; <b>Drag</b>: Kamera
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+  <script>
+    // --- Scene & Renderer ---
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.5, 1600);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    const hemiLight = new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 0.85);
+    scene.add(hemiLight);
+
+    const dirLight = new THREE.DirectionalLight(0xffedd5, 1.2);
+    dirLight.position.set(140, 220, 110);
+    dirLight.castShadow = true;
+    scene.add(dirLight);
+
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(2400, 2400),
+      new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.95 })
+    );
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    const worldGroup = new THREE.Group();
+    scene.add(worldGroup);
+
+    const statusEl = document.getElementById('status');
+    const minimapCanvas = document.getElementById('minimap');
+    const mctx = minimapCanvas.getContext('2d');
+
+    let roadSegments = [];
+    let buildingBoxes = [];
+
+    // --- Landmark Ringkas (KLCC gaya blok) ---
+    function addLandmark(x, z, w, d, h, color) {
+      const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(w, h, d),
+        new THREE.MeshStandardMaterial({ color, roughness: 0.45, metalness: 0.2 })
+      );
+      mesh.position.set(x, h / 2, z);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      worldGroup.add(mesh);
+    }
+
+    function buildDefaultCity() {
+      worldGroup.clear();
+      roadSegments = [];
+      buildingBoxes = [];
+
+      const roadMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.85 });
+      for (let i = -3; i <= 3; i++) {
+        const pos = i * 70;
+        const r1 = new THREE.Mesh(new THREE.BoxGeometry(14, 0.2, 520), roadMat);
+        r1.position.set(pos, 0.1, 0);
+        worldGroup.add(r1);
+        roadSegments.push([pos, -260, pos, 260]);
+
+        const r2 = new THREE.Mesh(new THREE.BoxGeometry(520, 0.2, 14), roadMat);
+        r2.position.set(0, 0.1, pos);
+        worldGroup.add(r2);
+        roadSegments.push([-260, pos, 260, pos]);
+      }
+
+      addLandmark(-18, -35, 16, 16, 130, 0x94a3b8);
+      addLandmark(18, -35, 16, 16, 130, 0x94a3b8);
+      addLandmark(105, 105, 22, 22, 65, 0x475569);
+      addLandmark(-105, 105, 36, 20, 14, 0xf59e0b);
+    }
+
+    // --- Parser Ringkas Fail .OSM ---
+    function parseOSMText(xmlText) {
+      const doc = new DOMParser().parseFromString(xmlText, 'text/xml');
+      const nodes = new Map();
+      let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+
+      doc.querySelectorAll('node').forEach(n => {
+        const id = n.getAttribute('id');
+        const lat = parseFloat(n.getAttribute('lat'));
+        const lon = parseFloat(n.getAttribute('lon'));
+        if (!Number.isNaN(lat) && !Number.isNaN(lon)) {
+          nodes.set(id, { lat, lon });
+          if (lat < minLat) minLat = lat;
+          if (lat > maxLat) maxLat = lat;
+          if (lon < minLon) minLon = lon;
+          if (lon > maxLon) maxLon = lon;
+        }
+      });
+
+      const centerLat = (minLat + maxLat) / 2;
+      const centerLon = (minLon + maxLon) / 2;
+      const scale = 111000 * 0.25; // skala permainan supaya mudah dijelajah
+
+      const toXZ = (lat, lon) => ({
+        x: (lon - centerLon) * Math.cos(centerLat * Math.PI / 180) * scale,
+        z: -(lat - centerLat) * scale
+      });
+
+      worldGroup.clear();
+      roadSegments = [];
+      buildingBoxes = [];
+
+      const roadMat = new THREE.MeshStandardMaterial({ color: 0x3b4252, roughness: 0.85 });
+      const bldgMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.65 });
+
+      let roadCount = 0;
+      let bldgCount = 0;
+
+      doc.querySelectorAll('way').forEach(w => {
+        const tags = {};
+        w.querySelectorAll('tag').forEach(t => { tags[t.getAttribute('k')] = t.getAttribute('v'); });
+        const pts = [];
+        w.querySelectorAll('nd').forEach(nd => {
+          const n = nodes.get(nd.getAttribute('ref'));
+          if (n) pts.push(toXZ(n.lat, n.lon));
+        });
+        if (pts.length < 2) return;
+
+        if (tags.highway) {
+          roadCount++;
+          for (let i = 0; i < pts.length - 1; i++) {
+            const a = pts[i], b = pts[i + 1];
+            const dx = b.x - a.x, dz = b.z - a.z;
+            const len = Math.hypot(dx, dz);
+            if (len < 0.5 || len > 400) continue;
+            const seg = new THREE.Mesh(new THREE.BoxGeometry(8, 0.25, len), roadMat);
+            seg.position.set((a.x + b.x) / 2, 0.12, (a.z + b.z) / 2);
+            seg.rotation.y = Math.atan2(dx, dz);
+            worldGroup.add(seg);
+            roadSegments.push([a.x, a.z, b.x, b.z]);
+          }
+        } else if (tags.building && bldgCount < 450) {
+          let sumX = 0, sumZ = 0, minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+          pts.forEach(p => {
+            sumX += p.x; sumZ += p.z;
+            if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+            if (p.z < minZ) minZ = p.z; if (p.z > maxZ) maxZ = p.z;
+          });
+          const wBox = Math.max(6, Math.min(60, maxX - minX));
+          const dBox = Math.max(6, Math.min(60, maxZ - minZ));
+          const levels = parseFloat(tags['building:levels']) || (3 + (bldgCount % 8));
+          const h = Math.max(8, Math.min(120, levels * 3.5));
+          const cx = sumX / pts.length, cz = sumZ / pts.length;
+
+          const box = new THREE.Mesh(new THREE.BoxGeometry(wBox, h, dBox), bldgMat);
+          box.position.set(cx, h / 2, cz);
+          worldGroup.add(box);
+          buildingBoxes.push({ x: cx, z: cz, hw: wBox / 2, hd: dBox / 2 });
+          bldgCount++;
+        }
+      });
+
+      statusEl.textContent = `OSM dimuat: ${roadCount} jalan, ${bldgCount} bangunan.`;
+    }
+
+    // --- Pemain & Motor Kapcai ---
+    const player = new THREE.Mesh(
+      new THREE.CapsuleGeometry ? new THREE.BoxGeometry(1.1, 2.2, 1.1) : new THREE.BoxGeometry(1.1, 2.2, 1.1),
+      new THREE.MeshStandardMaterial({ color: 0x38bdf8 })
+    );
+    player.position.set(0, 1.2, 15);
+    scene.add(player);
+
+    const moto = new THREE.Group();
+    const motoBody = new THREE.Mesh(new THREE.BoxGeometry(1.1, 1.0, 2.6), new THREE.MeshStandardMaterial({ color: 0xef4444 }));
+    motoBody.position.y = 0.8;
+    moto.add(motoBody);
+    moto.position.set(8, 0, 15);
+    scene.add(moto);
+
+    let inMoto = false;
+    let speed = 0;
+    let yaw = 0;
+    let camYaw = 0;
+    let camPitch = 0.45;
+
+    // --- Masa (Siang / Senja / Malam) ---
+    const modes = [
+      { name: 'Siang', sky: 0x38bdf8, fog: 0x7dd3fc, light: 1.35 },
+      { name: 'Senja', sky: 0x312e81, fog: 0xf97316, light: 0.9 },
+      { name: 'Malam', sky: 0x090d16, fog: 0x0f172a, light: 0.35 }
+    ];
+    let modeIdx = 1;
+    function applyTimeMode() {
+      const m = modes[modeIdx];
+      scene.background = new THREE.Color(m.sky);
+      scene.fog = new THREE.FogExp2(m.fog, 0.0022);
+      dirLight.intensity = m.light;
+      document.getElementById('btnTime').textContent = `Masa: ${m.name}`;
+    }
+
+    buildDefaultCity();
+    applyTimeMode();
+
+    // Cuba muat kl_map.glb jika wujud di repo GitHub
+    new THREE.GLTFLoader().load('./kl_map.glb', (gltf) => {
+      scene.add(gltf.scene);
+      statusEl.textContent = 'kl_map.glb berjaya dimuatkan.';
+    }, undefined, () => {});
+
+    // --- Input ---
+    const keys = {};
+    addEventListener('keydown', e => {
+      keys[e.code] = true;
+      if (e.code === 'KeyF') {
+        const dist = player.position.distanceTo(moto.position);
+        if (inMoto) {
+          inMoto = false;
+          player.position.set(moto.position.x + 2.2, 1.2, moto.position.z);
+        } else if (dist < 6) {
+          inMoto = true;
+          speed = 0;
+        }
+      }
+      if (e.code === 'KeyT') { modeIdx = (modeIdx + 1) % modes.length; applyTimeMode(); }
+    });
+    addEventListener('keyup', e => { keys[e.code] = false; });
+
+    let dragging = false, lastX = 0, lastY = 0;
+    renderer.domElement.addEventListener('pointerdown', e => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+    addEventListener('pointerup', () => dragging = false);
+    addEventListener('pointermove', e => {
+      if (!dragging) return;
+      camYaw -= (e.clientX - lastX) * 0.006;
+      camPitch = Math.max(0.12, Math.min(1.2, camPitch + (e.clientY - lastY) * 0.005));
+      lastX = e.clientX; lastY = e.clientY;
+    });
+
+    document.getElementById('osmInput').addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      parseOSMText(text);
+    });
+    document.getElementById('btnTime').addEventListener('click', () => { modeIdx = (modeIdx + 1) % modes.length; applyTimeMode(); });
+    document.getElementById('btnReset').addEventListener('click', () => {
+      inMoto = false; speed = 0;
+      player.position.set(0, 1.2, 15);
+      moto.position.set(8, 0, 15);
+      buildDefaultCity();
+      statusEl.textContent = 'Peta direset ke susun atur lalai.';
+    });
+
+    // --- Gelung Utama ---
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = 1 / 60;
+
+      const forward = (keys['KeyW'] || keys['ArrowUp'] ? 1 : 0) - (keys['KeyS'] || keys['ArrowDown'] ? 1 : 0);
+      const turn = (keys['KeyA'] || keys['ArrowLeft'] ? 1 : 0) - (keys['KeyD'] || keys['ArrowRight'] ? 1 : 0);
+      const boost = keys['ShiftLeft'] || keys['ShiftRight'];
+
+      if (inMoto) {
+        const accel = boost ? 44 : 26;
+        speed += forward * accel * dt;
+        speed *= 0.96;
+        speed = Math.max(-14, Math.min(boost ? 58 : 36, speed));
+        if (Math.abs(speed) > 0.4) yaw += turn * 2.2 * dt * Math.sign(speed);
+        moto.rotation.y = yaw;
+        moto.rotation.z = -turn * Math.min(0.35, Math.abs(speed) * 0.015);
+        moto.position.x += Math.sin(yaw) * speed * dt;
+        moto.position.z += Math.cos(yaw) * speed * dt;
+        player.position.set(moto.position.x, 1.5, moto.position.z);
+        player.rotation.y = yaw;
+      } else {
+        const moveSpeed = (boost ? 18 : 10) * dt;
+        if (turn) camYaw -= turn * 1.8 * dt;
+        if (forward) {
+          player.position.x += Math.sin(camYaw) * forward * moveSpeed;
+          player.position.z += Math.cos(camYaw) * forward * moveSpeed;
+          player.rotation.y = camYaw;
+        }
+      }
+
+      const target = inMoto ? moto.position : player.position;
+      const dist = inMoto ? 14 : 9;
+      camera.position.set(
+        target.x - Math.sin(camYaw) * Math.cos(camPitch) * dist,
+        target.y + Math.sin(camPitch) * dist + 1.5,
+        target.z - Math.cos(camYaw) * Math.cos(camPitch) * dist
+      );
+      camera.lookAt(target.x, target.y + 1.5, target.z);
+
+      // Minimap
+      mctx.clearRect(0, 0, 156, 156);
+      const scaleM = 0.22;
+      mctx.strokeStyle = 'rgba(148,163,184,0.5)';
+      mctx.lineWidth = 1.5;
+      for (let i = 0; i < Math.min(roadSegments.length, 400); i++) {
+        const [x1, z1, x2, z2] = roadSegments[i];
+        mctx.beginPath();
+        mctx.moveTo(78 + (x1 - target.x) * scaleM, 78 + (z1 - target.z) * scaleM);
+        mctx.lineTo(78 + (x2 - target.x) * scaleM, 78 + (z2 - target.z) * scaleM);
+        mctx.stroke();
+      }
+      mctx.fillStyle = inMoto ? '#ef4444' : '#38bdf8';
+      mctx.beginPath();
+      mctx.arc(78, 78, 4, 0, Math.PI * 2);
+      mctx.fill();
+
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+  </script>
+</body>
+</html>
